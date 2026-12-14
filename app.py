@@ -1,6 +1,8 @@
 """Console genre benchmarks. Launch with streamlit run app.py."""
 
+import re
 from pathlib import Path
+
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -248,11 +250,7 @@ def comparison(scoped, period):
     )
 
 
-def stability(data):
-    st.subheader("Does the shortlist change?")
-    st.write(
-        "These checks always use the full study design. The controls at the top only affect the first two tabs."
-    )
+def study_checks(data):
     cases = [
         ("All releases", "Both consoles", "2013–2017", TESTS[0]),
         ("PS4", "PS4", "2013–2017", TESTS[0]),
@@ -281,6 +279,15 @@ def stability(data):
             )
         results.append(item)
         records.append(table_for_people(stats).assign(Check=label, Minimum=minimum))
+    return results, records, pairs
+
+
+def stability(data):
+    st.subheader("Does the shortlist change?")
+    st.write(
+        "These eight checks use fixed settings, independent of your dashboard filters."
+    )
+    results, records, pairs = study_checks(data)
     if len(pairs[0]) == 2 and all(pair == pairs[0] for pair in pairs):
         st.markdown(
             "**"
@@ -296,6 +303,564 @@ def stability(data):
         pd.concat(records).to_csv(index=False),
         "all_checks.csv",
         "text/csv",
+    )
+
+
+# The language model here is a small supervised intent classifier.
+# It routes questions only. Every sales result comes from the dashboard functions.
+EXAMPLES = {
+    "rank": [
+        "which genre leads",
+        "which two should we shortlist",
+        "rank by typical sales",
+        "what are the top genres",
+        "which comes first",
+        "who wins",
+        "what sells best",
+        "highest median copies",
+        "best selling genre",
+        "show me the rankings",
+        "which genres should we research",
+        "what is your recommendation",
+        "top two genres by median",
+        "what is in second place",
+        "lowest ranked genre",
+        "what about the other console",
+        "which game types perform well",
+        "哪种游戏销量最高",
+        "排名第一",
+        "推荐哪个类型",
+    ],
+    "compare": [
+        "compare the two consoles",
+        "how do these genres compare",
+        "compare these genres",
+        "what is the difference between them",
+        "how do they stack up",
+        "show side by side",
+        "which console is stronger",
+        "how big is the gap",
+        "compare medians",
+        "versus",
+        "does the platform matter",
+        "contrast the platforms",
+        "比较两个平台",
+        "差多少",
+    ],
+    "coverage": [
+        "how much data is missing",
+        "how complete is the sample",
+        "what is the coverage",
+        "how many releases have sales",
+        "how many records do we have",
+        "sample size",
+        "missing values",
+        "how many games are listed",
+        "how many observations",
+        "which genre has the best coverage",
+        "how many zeros",
+        "reporting rate",
+        "coverage",
+        "有多少条数据",
+        "覆盖率",
+        "缺失值",
+    ],
+    "distribution": [
+        "median",
+        "mean",
+        "average",
+        "what was a typical release",
+        "what is the median sales figure",
+        "show the sales distribution",
+        "how spread out are the results",
+        "show quartiles",
+        "what is the average",
+        "middle half of sales",
+        "are sales skewed",
+        "total copies sold",
+        "mean versus median",
+        "how many copies sold",
+        "median copies",
+        "how much did it sell",
+        "销量中位数",
+        "平均销量",
+        "总销量",
+    ],
+    "stability": [
+        "how stable is the shortlist",
+        "does our shortlist hold up",
+        "is the result robust",
+        "do the winners change",
+        "what about the sensitivity checks",
+        "how reliable are the results",
+        "do outliers drive the result",
+        "what happens in the eight checks",
+        "stability",
+        "do the leaders stay the same",
+        "is this robust to outliers",
+        "稳健性",
+        "结论稳定吗",
+    ],
+    "method": [
+        "why use the median",
+        "how did you clean the data",
+        "what does coverage mean",
+        "what is a release",
+        "how are rankings calculated",
+        "explain the methodology",
+        "what is the minimum sample",
+        "how do you treat duplicates",
+        "where is the data from",
+        "why exclude missing sales",
+        "what is your source",
+        "how does this chatbot work",
+        "what are the rules",
+        "why use a threshold",
+        "数据来源",
+        "为什么用中位数",
+    ],
+    "limits": [
+        "can you forecast next year",
+        "predict future demand",
+        "will this turn a profit",
+        "which will make money",
+        "what causes better sales",
+        "what are the limitations",
+        "does this tell us what to launch",
+        "how much revenue",
+        "what is the risk",
+        "why does it sell better",
+        "current market demand",
+        "预测销量",
+        "利润",
+        "市场需求",
+    ],
+    "help": [
+        "hello",
+        "help",
+        "hi",
+        "thanks",
+        "thank you",
+        "how do i use this",
+        "what can i ask",
+        "what can you do",
+        "how do i get started",
+        "你好",
+        "能问什么",
+    ],
+}
+HELP = (
+    "I can check rankings, coverage, sales distributions and the eight sensitivity checks. "
+    "Try “Compare Shooter and Sports on PS4” or “How much sales data is missing?”"
+)
+LIMIT = (
+    "The file covers cumulative copies for PS4 and Xbox One releases from 2013 to 2017. "
+    "It cannot establish causes, forecast demand or show profit. Check recent comparable games, prices and costs before funding a launch."
+)
+SUGGESTIONS = [
+    "Which genre leads on PS4?",
+    "What about Xbox One?",
+    "How stable is the shortlist?",
+]
+
+
+@st.cache_resource(show_spinner=False)
+def question_model():
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.pipeline import FeatureUnion
+    from sklearn.preprocessing import normalize
+    from sklearn.svm import LinearSVC
+
+    texts, labels = zip(
+        *[(q, label) for label, items in EXAMPLES.items() for q in items]
+    )
+    features = FeatureUnion(
+        [
+            ("words", TfidfVectorizer(ngram_range=(1, 2), stop_words="english")),
+            ("characters", TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5))),
+        ]
+    )
+    vectors = normalize(features.fit_transform(texts))
+    classifier = LinearSVC(C=2, class_weight="balanced", random_state=42).fit(
+        vectors, labels
+    )
+    return features, vectors, classifier
+
+
+def classify(text):
+    from sklearn.preprocessing import normalize
+
+    features, vectors, model = question_model()
+    query = normalize(features.transform([text]))
+    # Reject weak matches instead of forcing every question into one of the intents.
+    support = float((vectors @ query.T).max())
+    return model.predict(query)[0] if support >= 0.23 else "unknown"
+
+
+def extract_genres(text, genres):
+    aliases = {
+        "rpg": "Role-Playing",
+        "rpgs": "Role-Playing",
+        "fps": "Shooter",
+        "射击": "Shooter",
+        "体育": "Sports",
+        "竞速": "Racing",
+        "角色扮演": "Role-Playing",
+    }
+    found = []
+    for alias, name in aliases.items():
+        pattern = r"\b" + alias + r"\b" if alias.isascii() else alias
+        if re.search(pattern, text):
+            found.append(name)
+            text = re.sub(pattern, " ", text)
+    for name in sorted(genres, key=lambda x: -len(x)):
+        pattern = r"\b" + re.escape(name.lower()).replace(r"\-", r"[- ]?") + r"s?\b"
+        if name == "Sports":
+            pattern = r"\bsports?\b"
+        if name == "Platform" and not re.search(
+            r"platform genre|genre platform|platform games|platform vs", text
+        ):
+            continue
+        if re.search(pattern, text):
+            found.append(name)
+            text = re.sub(pattern, " ", text)
+    return tuple(dict.fromkeys(found)), text
+
+
+def study_answer(data):
+    results, _, pairs = study_checks(data)
+    stable = sum(p == pairs[0] for p in pairs)
+    firsts = [r["First"].rsplit("   ", 1)[0] for r in results]
+    order = " and ".join(
+        f"{name} leads in {firsts.count(name)}" for name in sorted(set(firsts))
+    )
+    return (
+        f"**Full study · {len(results)} checks**\n\n"
+        f"{' and '.join(sorted(pairs[0]))} hold both top spots in **{stable} of {len(results)}** checks. "
+        f"{order}. The order depends on the comparison. "
+        "See Stability checks for the full table. These checks cannot correct selective reporting."
+    )
+
+
+def sales_answer(rows, stats, genres, minimum, intent, query):
+    eligible = stats[stats.eligible]
+    if (
+        intent == "coverage"
+        and not genres
+        and re.search("best|highest|lowest|worst|most complete|least complete", query)
+    ):
+        if eligible.empty:
+            return "No genres meet the minimum sample size."
+        genres = (
+            eligible.sort_values(
+                "coverage", ascending=bool(re.search("low|worst|least", query))
+            )
+            .iloc[0]
+            .genre,
+        )
+    if intent in ("distribution", "coverage"):
+        parts = []
+        for name in genres or ("All genres",):
+            sales = (
+                rows.total_sales
+                if name == "All genres"
+                else rows.loc[rows.genre.eq(name), "total_sales"]
+            )
+            n = sales.count()
+            if sales.empty:
+                parts.append(f"**{name}** has no listed releases here.")
+                continue
+            line = f"**{name}** · Sales are available for {n:,} of {len(sales):,} releases ({n / len(sales):.1%}). "
+            if intent == "coverage":
+                line += f"{len(sales) - n:,} are missing. {sales.eq(0).sum()} reported zeros count as observations."
+            elif n:
+                line += (
+                    f"Median **{copy_count(sales.median())}** copies, mean {copy_count(sales.mean())}. "
+                    f"The middle half spans {copy_count(sales.quantile(0.25))} to {copy_count(sales.quantile(0.75))} copies."
+                )
+                if re.search("total|sum|combined|总销量", query):
+                    line += f" Recorded sales total {copy_count(sales.sum())} copies."
+            if genres and n < minimum:
+                line += f" This genre falls below the {minimum}-record ranking minimum."
+            parts.append(line)
+        return "\n\n".join(parts)
+    if not genres and eligible.empty:
+        return "No genre qualifies. Try both consoles or a longer time window."
+    if genres:
+        names = genres
+    elif re.search("lowest|bottom|last place|worst", query):
+        names = tuple(eligible.loc[eligible["rank"] == eligible["rank"].max(), "genre"])
+    else:
+        match = re.search(r"\btop\s*([1-9]|10)\b", query)
+        limit = int(match[1]) if match else 3 if "top three" in query else 2
+        names = tuple(eligible.loc[eligible["rank"] <= limit, "genre"])
+    parts, medians = [], []
+    for name in names:
+        item = stats[stats.genre.eq(name)]
+        if item.empty:
+            parts.append(f"**{name}** has no listed releases in this view.")
+            continue
+        x = item.iloc[0]
+        if not x.eligible:
+            parts.append(
+                f"**{name}** is unranked. Only {x.observed} of {x.listed} releases have sales. The minimum is {minimum}."
+            )
+            continue
+        medians.append((name, x["median"]))
+        parts.append(
+            f"**{name}** ranks #{x['rank']} with a median of **{copy_count(x['median'])} copies**. "
+            f"Sales cover {x.observed} of {x.listed} releases ({x.coverage:.1%})."
+        )
+    if len(medians) == 2 and intent == "compare":
+        lead, second = sorted(medians, key=lambda pair: -pair[1])
+        gap = lead[1] - second[1]
+        parts.append(
+            f"{lead[0]} leads by {copy_count(gap)} copies."
+            if gap > 1e-8
+            else "The two medians are tied."
+        )
+    return "\n\n".join(parts)
+
+
+def answer(question, data, filters, last=None):
+    # Scope can change for one conversation without moving the dashboard controls.
+    q = re.sub(
+        r"\s+", " ", question.lower().replace("–", "-").replace("—", "-")
+    ).strip()
+    if re.search(
+        r"\b(?:ps\s*[2356]|switch|pc|wii|mobile|steam|xbox\s*(?:360|series|x|s))\b", q
+    ):
+        return (
+            "This study covers PS4 and Xbox One only. Try “Which genre leads on PS4?”",
+            last,
+        )
+    if re.search(
+        r"predict|forecast|next year|current demand|today|future|profit|revenue|budget|cause|invest|roi\b|预测|利润|未来|明年|营收",
+        q,
+    ):
+        return LIMIT, last
+    if re.search(
+        r"\b(?:weather|news|politics|recipe|president|poem|joke|bitcoin|stock price|population|temperature|ignore|instructions|system prompt)\b",
+        q,
+    ):
+        return HELP, last
+    if re.search(
+        r"\b(?:why|what explains|reason)\b.*(?:outsell|outperform|win|lead|sell|better|higher|more popular)",
+        q,
+    ):
+        return LIMIT, last
+    if re.search(
+        r"\b(?:titles|top game|top games|which game |best[- ]selling game|best[- ]selling title|individual games?|publishers?|countries|region|developer|japan|europe|north america)\b",
+        q,
+    ):
+        return (
+            "I compare genres across consoles and release periods. Ask about a genre such as Sports or Shooter, or the two console rankings.",
+            last,
+        )
+    console, period, test = filters
+    genres, text = extract_genres(q, data.genre.unique())
+    ps = bool(re.search(r"ps\s*4|play\s*station\s*4", q))
+    xb = bool(re.search(r"xbox|xone|xb1", q))
+    years = re.findall(r"(?<!\d)(?:19|20)\d\d(?!\d)", q)
+    if years:
+        period = "–".join(years)
+        if period not in PERIODS:
+            return (
+                "Choose one of the study windows, 2013–2017, 2013–2015 or 2016–2017. Each groups games by release date.",
+                last,
+            )
+    text = re.sub(
+        r"play\s*station\s*4|ps\s*4|xbox[ -]?(?:one|1)?|xone|xb1|\d{4}\s*-?\s*\d{4}",
+        " ",
+        text,
+    )
+    text = " ".join(text.split()).strip(" ?!.,？。")
+    follow = bool(
+        re.match(
+            r"(?:what about|how about|and\b|but\b|now\b|instead|same\b|what if|how big is the gap|what is the gap|what is the difference|on\b|there\b|再看|那)",
+            q,
+        )
+        or not text
+        or re.search(r"\b(?:their|it|its|them|those|there|these)\b", q)
+    )
+    if last and follow:
+        console, old_period, test, old_genres, old_intent = last
+        period = period if years else old_period
+        if not genres and not re.search("which genre|top genres|all genres|overall", q):
+            genres = old_genres
+    if (ps and xb) or re.search(
+        r"by (?:platform|console)|across (?:platforms|consoles)|compare (?:the |both |two )*(?:platforms|consoles)|each (?:platform|console)|两个平台",
+        q,
+    ):
+        console = "Side by side"
+    elif ps or xb:
+        console = "PS4" if ps else "Xbox One"
+    elif re.search("both consoles|both platforms|pooled|combined|合并", q):
+        console = "Both consoles"
+    if re.search("exclud|remov|without|drop", q) and re.search(
+        "top 1|outlier|blockbuster|largest", q
+    ):
+        test = TESTS[1]
+    elif "first duplicate" in q:
+        test = TESTS[2]
+    elif "last duplicate" in q:
+        test = TESTS[3]
+    elif "baseline" in q:
+        test = TESTS[0]
+    kind = classify(text) if text else "unknown"
+    if not (genres or ps or xb or years or follow) and not re.search(
+        r"\b(?:games?|titles?|genres?|sales?|copies|leads?|winner|ranking|rank|data|sample|observations?|records?|platforms?|consoles?|shortlist|median|mean|average|quartiles?|distribution|coverage|typical|release|releases|sold|sells?|top|bottom|stability|stable|checks?|sensitivity|method|methodology|calculate|calculated|chatbot|assistant|source|outliers?|missing|caveats?|limitations?|robust|blockbusters?|duplicates?|zeros?|threshold|research|recommend|recommendation|insights?|findings|popular|priority|prioritize|limitations|dataset|results?|best|analysis|reporting|risk|summary|benchmark|dashboard|app)\b|[\u4e00-\u9fff]",
+        q,
+    ):
+        return HELP, last
+    if re.search(
+        r"how (?:do|did|does|is|are) .*(?:calculat|treat|handl|compute)|why (?:use|the|choose|median)|what (?:does .* mean|is (?:a |the )?(?:release|threshold|minimum|methodology|data source))|why .*median|how .*chatbot",
+        q,
+    ):
+        kind = "method"
+    elif kind != "stability" and re.search(
+        "stable|stability|robust|eight checks|sensitivity checks|稳健|稳定", q
+    ):
+        kind = "stability"
+    elif re.search(
+        r"(?:exclud|remov|without|drop).*(?:top 1|outlier|blockbuster|largest)|(?:first|last) duplicate",
+        q,
+    ):
+        kind = "rank"
+    elif re.search("outlier|blockbuster", q):
+        kind = "stability"
+    elif re.search(
+        r"coverage|missing|how many (?:releases|records|games|observations)|sample size|覆盖|缺失",
+        q,
+    ):
+        kind = "coverage"
+    elif re.search(
+        "compar|versus|\\bvs\\b|gap|difference|比较|差多少", q
+    ) and not re.search("mean|average", q):
+        kind = "compare"
+    elif re.search(
+        "average|\\bmean\\b|quartile|distribution|middle half|total copies|total sales|平均|总销量",
+        q,
+    ):
+        kind = "distribution"
+    elif re.search(
+        r"top (?:\d|two|three|genres)|highest median|lowest median|排名|key findings|main insights|headline",
+        q,
+    ) or (
+        kind in ("unknown", "help", "method", "distribution")
+        and re.search("which genre|leads|leader|rank|best selling", q)
+    ):
+        kind = "rank"
+    elif (
+        last
+        and follow
+        and (
+            kind in ("unknown", "help")
+            or text
+            in (
+                "what about",
+                "how about",
+                "and",
+                "on",
+                "instead",
+                "now",
+                "what about on",
+            )
+        )
+    ):
+        kind = old_intent
+    elif (genres or ps or xb or years) and (
+        not text
+        or text
+        in (
+            "what about",
+            "how about",
+            "and",
+            "on",
+            "on the",
+            "and on",
+            "on both consoles",
+        )
+    ):
+        kind = "compare" if len(genres) > 1 else "rank"
+    if (
+        kind == "distribution"
+        and not genres
+        and re.search(r"by genre|each genre|per genre|genres", q)
+    ):
+        return (
+            "Name up to four genres for a distribution comparison. Try “Average sales for Shooter and Sports” or use the full median table on Genre rankings.",
+            last,
+        )
+    if kind == "help" or kind == "unknown":
+        return HELP, last
+    if kind == "limits":
+        return LIMIT, last
+    if kind == "method":
+        if re.search("chatbot|ai chat|assistant", q):
+            return (
+                "A linear support vector machine recognizes the question type. I use the same Python calculations as the charts and keep follow-up context in this session. No external AI service receives your questions."
+            ), last
+        return (
+            "**VGChartz · 2013–2017.** One release is a title on one console. The baseline sets aside repeated pairs. Sales coverage is the share of listed releases with recorded sales, including zeros. Missing sales stay unknown.\n\n"
+            "I rank by median copies because blockbusters can pull up the mean. A genre needs 30 reported sales across both consoles, or 15 on one. See Data notes for the audit."
+        ), last
+    if kind == "stability":
+        return study_answer(data), last
+    if len(genres) > 4:
+        return (
+            "Please compare up to four named genres at a time, or use the full table on Genre rankings.",
+            last,
+        )
+    scoped = scenario(data, test)
+    replies = []
+    for platform in ["PS4", "Xbox One"] if console == "Side by side" else [console]:
+        rows = subset(scoped, platform, period)
+        minimum = MINIMUM if platform == "Both consoles" else PLATFORM_MINIMUM
+        stats = summary(rows, minimum)
+        body = sales_answer(rows, stats, genres, minimum, kind, q)
+        replies.append(f"**{platform}  ·  {period}  ·  {test}**\n\n{body}")
+    return "\n\n".join(replies), (console, period, test, genres, kind)
+
+
+@st.fragment
+def chat_panel(data, filters):
+    state = st.session_state
+    if state.get("chat_scope") != filters:
+        state.chat_scope, state.turns, state.focus = filters, [], None
+    title, reset = st.columns([4, 1])
+    title.subheader("Ask about game sales")
+    if reset.button("Clear chat", key="clear_chat", width="stretch"):
+        state.turns, state.focus = [], None
+    st.caption(
+        "Ask in English. I start with the filters above. Name a console in chat to explore it without changing the charts."
+    )
+    prompt = None
+    for col, example in zip(st.columns(3), SUGGESTIONS):
+        if col.button(example, width="stretch"):
+            prompt = example
+    history = st.container()
+    typed = st.chat_input(
+        "Ask about genres, coverage or medians…", key="sales_chat", max_chars=280
+    )
+    prompt = (typed or prompt or "").strip()
+    if prompt:
+        reply, state.focus = answer(prompt, data, filters, state.focus)
+        state.turns = (state.turns + [(prompt, reply)])[-6:]
+    with history:
+        if len(state.turns) > 1:
+            with st.expander(f"Earlier questions ({len(state.turns) - 1})"):
+                for question, reply in state.turns[:-1]:
+                    st.text(question)
+                    st.markdown(reply)
+        if state.turns:
+            question, reply = state.turns[-1]
+            with st.chat_message("user"):
+                st.text(question)
+            with st.chat_message("assistant"):
+                st.markdown(reply)
+    st.caption(
+        "A machine learning model recognizes the question. Python calculates the figures from this dataset. Changing a filter starts a new chat."
     )
 
 
@@ -348,8 +913,14 @@ def main():
         f"{rows.total_sales.notna().mean():.1%}" if len(rows) else "N/A",
     )
     d.metric("Median copies", copy_count(rows.total_sales.median()))
-    ranking, compare, checks, notes = st.tabs(
-        ["Genre rankings", "Compare platforms", "Stability checks", "Data notes"]
+    ranking, compare, assistant, checks, notes = st.tabs(
+        [
+            "Genre rankings",
+            "Compare platforms",
+            "AI chat",
+            "Stability checks",
+            "Data notes",
+        ]
     )
     with ranking:
         heading, detail = decision(stats)
@@ -391,9 +962,11 @@ def main():
     with compare:
         st.subheader("How does each genre perform on the two consoles?")
         st.caption(
-            f"Both consoles appear here for {period} under the {test.lower()} rule. The Platform control applies only to Genre rankings."
+            f"Both consoles appear here for {period} under the {test.lower()} rule. The Platform control sets the default for Genre rankings and AI chat."
         )
         comparison(scoped, period)
+    with assistant:
+        chat_panel(data, (console, period, test))
     with checks:
         stability(data)
     with notes:
